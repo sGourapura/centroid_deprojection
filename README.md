@@ -1,2 +1,132 @@
 # centroid_deprojection
-Uses deprojection modified from BICEP paper to iteratively find 10-minute centroid offsets
+Uses deprojection modified from the BICEP2. III. INSTRUMENTAL SYSTEMATICS paper
+(https://iopscience.iop.org/article/10.1088/0004-637X/814/2/110/pdf)
+to iteratively find 10-minute centroid offsets.
+
+-- Suren Gourapura
+
+Welcome to the deprojection pipeline for the purpose of milestones! These steps
+will take a point product + offsets bolotable and result in milestones. The code
+is designed for the SPIDER-2 experiment and uses its shared codebase for much 
+of the heavy lifting.
+
+In words, run deprojection on every detector from every fpu iteratively until 
+the outputted steps approach zero. Fit the skygrid model on the outputted 
+per-detector per-chunk pointing data to get averaged flight offsets and 
+in-flight AZ (actually cross-EL), EL, Roll variations. Run simulations to 
+estimate the error in these variations due to the number of detectors fit and 
+RMS of the fits. Finally, remove outliers with a Gaussian Process and save the 
+resulting milestones.
+
+1. Run dp_iterate.py for each fpu
+   There's a run script in submits/submit_iterate.sh
+   Something like: python dp_iterate.py --submit --ppn 28 --fpu 1
+
+   There are arguments for fpu, channel, max iterations, tolerance, 
+   restart, nominal offsets, chunk size, submit/run. There are also hardcoded 
+   arguments at the top of the file for which products are being used, the Y 
+   sim map, the flag percent above which to discard a chunk, a max delta above
+   which iteration is terminated, and if we use dot product gain.
+
+   If the job dies at any point, rerunning it will pick up where you left off. 
+   Takes ~24 hours
+
+2. Run fit_skygrid.py for each fpu
+   python fit_skygrid.py
+
+   This gets the whole flight fits of each fpu, to be used to make simpler 
+   skygrid templates to fit throughout flight. There could be a 
+   script that takes the outputted fits and writes new offset bolotables.
+
+   Takes 21 minutes
+
+3. Update fit_tag_dict in get_tags() in util_deproj.py
+   Add the number of detectors/pairs fit by fit_skygrid.py per fpu
+   into the dictionary. This will let you load them later. Procedure is manual
+   to let one generate many skygrid fits and choose the desired one for later 
+   steps.
+
+4. Run fit_ms_parallel.py
+   There's a run script in submits/submit_fit_milestones.sh
+   python fit_ms_parallel.py --submit --ppn 28 --fpus 1 2 3 4 5 6 --chunk-size 10 --run-tag point06_delay
+
+   By taking the full flight fit parameters per fpu for detsep, tile positions, and
+   tile rotations, you can fit for just the AZ, EL, and Roll of the boresight
+   per chunk. This is stored as a single text file. The stored errors are the fit
+   errors, which are not the final errors we use for milestones.
+
+   If the job dies at any point, rerunning it will pick up where you left off.
+   Takes ~2 hrs 55 min
+
+5. Run error_est.py
+   There's a run script in submits/submit_error_est.sh
+   python error_est.py --submit --ppn 28 --fpus 1 2 3 4 5 6 --chunk-size 10 --run-tag point06_delay --make-plots --write-uncleaned
+
+   We need simulations to calculate the estimated error given the fit RMS and 
+   number of detectors fitted. The fit errors themselves are too small to be 
+   realistic and don't allow for error in deprojection results; we will use them
+   for making a cut of milestones later. We can simulate generating milestones 
+   from noisy realizations of detectors in the fitted full-flight skygrid. 
+   Specifically, create two sets of sims:
+
+   a. Varying noise sim: Pick median_num_dets detectors at random, inject noise, 
+      try to fit. Generate nsims per step, steps defined by noise_arcmin.
+      Create text file of: input_noise, rms, az_fit, el_fit, roll_fit
+
+   b. Varying number of detectors: Inject the median noise; vary the number of 
+      detectors used for fitting. Generate nsims per step, steps defined by
+      det_steps.
+      Create text file of: num_dets, rms, az_fit, el_fit, roll_fit
+
+   Do sim A. Fit the parameter errors with a linear function. Fit the 
+   injected noise vs. RMS with an interpolator and get the injected noise 
+   equivalent to the median RMS. Take that noise value and run sim B. Fit with 
+   a polylogarithmic to get parameter errors vs. number of detectors. Estimate
+   errors from both methods per milestone and assign the larger error per 
+   parameter per milestone. This script will generate a 
+   x_avg_uncleaned_10min_00.txt file with both the skygrid fit sigmas and sim 
+   error sigmas: sample, delta_AZ, delta_EL, delta_Roll, sigma_delta_AZ, 
+   sigma_delta_EL, sigma_delta_Roll, fit_err_AZ, fit_err_EL, fit_err_Roll
+
+   If the job dies at any point, rerunning it will pick up where you left off.
+   Takes 5 hrs 28 min
+
+6. Run gpr_iterate.py
+   There's a submit script in submits/submit_gpr_iterate.sh
+   python gpr_iterate.py
+
+   We are almost done! The last step is to remove outliers and generate the 
+   final milestone product. This script reads the raw milestones generated by
+   fit_sim_error.py and applies two types of cuts. The first is a cut on the 
+   milestone fit error, which is chosen by fit_err_thresh. The second is a 
+   procedure where Gaussian Process Regression is used to fit the
+   milestones, outlier points more than 2 sigma discrepant are removed, and the 
+   process is repeated until no more outlier points are removed. The script
+   will save the final milestone file, the orange best fit curve's value per 
+   x minute chunk, and a plot.
+
+   Takes 41 minutes
+
+Finished!
+
+Two other scripts you will likely want to run:
+
+ * skygrid_to_btables.py
+   python skygrid_to_btables.py
+   
+   Will write your fitted skygrids from fit_skygrid.py into the unifile bolotable
+   format, to be put into
+   spider_tools/python/spider_analysis/config/spider2/bolotables
+   Can be run at any point after step 2
+
+   Takes 10 seconds to run
+
+ * format_cleaned_ms.py
+   python format_cleaned_ms.py
+
+   Writes your final cleaned milestones and writes them in the milestone_class
+   preferred way, with the right headers and priors
+
+Some steps will take a day or two to run whereas others will take a few minutes. 
+I estimate about 3 days nonstop to run everything from scratch for all six fpus 
+using 3 nodes on birdeater. Realistically, a week
